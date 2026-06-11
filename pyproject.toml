@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bicheck"
-version = "0.1.1"
+version = "0.1.2"
 description = "Instant health check for Power BI and Tableau reports"
 readme = "README.md"
 license = { text = "MIT" }

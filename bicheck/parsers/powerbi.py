@@ -1,11 +1,29 @@
 import zipfile
 import json
 import re
-from pathlib import Path
+import io
+
+KNOWN_VISUALS = {
+    "barChart", "lineChart", "card", "slicer", "table", "matrix",
+    "pieChart", "funnel", "columnChart", "donutChart", "scatterChart",
+    "areaChart", "ribbonChart", "waterfallChart", "treemap", "gauge",
+    "kpi", "multiRowCard", "image", "textbox", "shape", "actionButton",
+    "arcGISMap", "filledMap", "map", "clusteredBarChart",
+    "clusteredColumnChart", "tableEx", "pivotTable", "cardNew",
+    "stackedBarChart", "stackedColumnChart", "hundredPercentStackedBarChart",
+    "hundredPercentStackedColumnChart", "lineClusteredColumnComboChart",
+    "lineStackedColumnComboChart", "realTimeLineChart", "decompositionTreeVisual",
+    "keyDriversVisual", "qnaVisual", "smartNarrativeVisual", "xVizBulletChart",
+    "",
+}
+
+SUSPECT_NAME_PATTERNS = re.compile(
+    r'^(dummy|test|temp|old|copy|new|delete|unused|placeholder|draft|backup|sample)',
+    re.IGNORECASE
+)
 
 
 def parse_pbix(file_bytes: bytes) -> dict:
-    """Extract audit data from a .pbix file (which is a ZIP archive)."""
     results = {
         "tool": "powerbi",
         "pages": [],
@@ -13,56 +31,52 @@ def parse_pbix(file_bytes: bytes) -> dict:
         "tables": [],
         "relationships": [],
         "visuals": [],
+        "fields_used": set(),
+        "custom_visuals": set(),
+        "implicit_measures": [],
+        "suspect_measures": [],
         "issues": [],
     }
 
     try:
-        import io
         zf = zipfile.ZipFile(io.BytesIO(file_bytes))
         names = zf.namelist()
 
-        # --- Layout (pages + visuals) ---
-        layout_files = [n for n in names if "Report/Layout" in n or n == "Report/Layout"]
+        # --- Layout (pages + visuals + fields) ---
+        layout_files = [n for n in names if n == "Report/Layout" or n.startswith("Report/Layout")]
         for lf in layout_files:
             try:
                 raw = zf.read(lf).decode("utf-16-le", errors="ignore")
                 layout = json.loads(raw)
-                sections = layout.get("sections", [])
-                for section in sections:
-                    page_name = section.get("displayName", "Unnamed Page")
-                    visual_containers = section.get("visualContainers", [])
-                    results["pages"].append(page_name)
-                    for vc in visual_containers:
-                        try:
-                            cfg = json.loads(vc.get("config", "{}"))
-                            visual_type = (
-                                cfg.get("singleVisual", {})
-                                .get("visualType", "unknown")
-                            )
-                            results["visuals"].append({
-                                "page": page_name,
-                                "type": visual_type,
-                            })
-                        except Exception:
-                            pass
+                _extract_layout(layout, results)
             except Exception:
                 pass
 
-        # --- Data model (tables, measures, relationships) ---
-        # Newer .pbix files use binary "DataModel" (VertiPaq/ABF format)
-        # Older ones use "DataModelSchema" (JSON). We can only parse JSON.
+        # --- Table names from DiagramLayout (works even with binary DataModel) ---
+        if "DiagramLayout" in names:
+            try:
+                raw = zf.read("DiagramLayout").decode("utf-16-le", errors="ignore")
+                diagram = json.loads(raw)
+                for diag in diagram.get("diagrams", []):
+                    for node in diag.get("nodes", []):
+                        idx = node.get("nodeIndex", "")
+                        parts = idx.split(" ", 1)
+                        if len(parts) == 2 and parts[1]:
+                            results["tables"].append(parts[1])
+            except Exception:
+                pass
+
+        # --- Data model JSON (older format only) ---
         has_binary_model = "DataModel" in names and "DataModelSchema" not in names
         if has_binary_model:
             results["binary_model"] = True
 
-        model_files = [n for n in names if "DataModelSchema" in n]
-        for mf in model_files:
+        for mf in [n for n in names if "DataModelSchema" in n]:
             try:
                 raw = zf.read(mf)
                 for encoding in ("utf-16-le", "utf-8"):
                     try:
-                        text = raw.decode(encoding, errors="ignore")
-                        model = json.loads(text)
+                        model = json.loads(raw.decode(encoding, errors="ignore"))
                         _extract_model(model, results)
                         break
                     except Exception:
@@ -70,35 +84,56 @@ def parse_pbix(file_bytes: bytes) -> dict:
             except Exception:
                 pass
 
-        # Fallback: scan any JSON-like file for measures
-        if not results["measures"] and not has_binary_model:
-            for name in names:
-                if name.endswith(".json"):
-                    try:
-                        raw = zf.read(name).decode("utf-8", errors="ignore")
-                        data = json.loads(raw)
-                        _extract_model(data, results)
-                    except Exception:
-                        pass
-
     except Exception as e:
         results["parse_error"] = str(e)
 
+    results["fields_used"] = list(results["fields_used"])
+    results["custom_visuals"] = list(results["custom_visuals"])
     results["issues"] = _run_powerbi_checks(results)
     return results
+
+
+def _extract_layout(layout: dict, results: dict):
+    for section in layout.get("sections", []):
+        page_name = section.get("displayName", "Unnamed Page")
+        results["pages"].append(page_name)
+        for vc in section.get("visualContainers", []):
+            try:
+                cfg = json.loads(vc.get("config", "{}"))
+                sv = cfg.get("singleVisual", {})
+                vtype = sv.get("visualType", "")
+
+                results["visuals"].append({"page": page_name, "type": vtype})
+
+                if vtype and vtype not in KNOWN_VISUALS:
+                    results["custom_visuals"].add(vtype)
+
+                # Extract field references from projections
+                for proj in sv.get("projections", {}).values():
+                    for p in proj:
+                        qref = p.get("queryRef", "")
+                        if qref:
+                            results["fields_used"].add(qref)
+                            # Detect implicit aggregations e.g. Sum(Table.Column)
+                            if re.match(r'^(Sum|Count|Average|Min|Max)\(', qref, re.IGNORECASE):
+                                results["implicit_measures"].append(qref)
+
+            except Exception:
+                pass
 
 
 def _extract_model(model: dict, results: dict):
     model_data = model.get("model", model)
     for table in model_data.get("tables", []):
         table_name = table.get("name", "Unknown")
-        results["tables"].append(table_name)
+        if table_name not in results["tables"]:
+            results["tables"].append(table_name)
         for measure in table.get("measures", []):
-            results["measures"].append({
-                "name": measure.get("name"),
-                "expression": measure.get("expression", ""),
-                "table": table_name,
-            })
+            name = measure.get("name", "")
+            expr = measure.get("expression", "")
+            results["measures"].append({"name": name, "expression": expr, "table": table_name})
+            if SUSPECT_NAME_PATTERNS.match(name):
+                results["suspect_measures"].append(name)
     for rel in model_data.get("relationships", []):
         results["relationships"].append({
             "from": rel.get("fromTable"),
@@ -110,7 +145,7 @@ def _extract_model(model: dict, results: dict):
 def _run_powerbi_checks(data: dict) -> list:
     issues = []
 
-    # Visuals per page
+    # --- Visual checks (work on all files) ---
     for page in data["pages"]:
         page_visuals = [v for v in data["visuals"] if v["page"] == page]
         if len(page_visuals) > 8:
@@ -122,7 +157,49 @@ def _run_powerbi_checks(data: dict) -> list:
                 "fix": "Split into multiple focused pages or remove low-value visuals.",
             })
 
-    # Measures with complex nested DAX
+    # Custom visuals
+    custom = [v for v in data["custom_visuals"] if v]
+    if custom:
+        issues.append({
+            "severity": "high",
+            "category": "Security & Performance",
+            "title": f"{len(custom)} unverified custom visual(s) detected",
+            "detail": f"Custom visuals are not certified by Microsoft and can introduce security risks or slow load times: {', '.join(custom[:3])}.",
+            "fix": "Replace with certified Microsoft visuals where possible, or verify these are from a trusted publisher.",
+        })
+
+    # Implicit measures (fields dragged in raw instead of proper DAX)
+    if data["implicit_measures"]:
+        unique_implicit = list(set(data["implicit_measures"]))[:5]
+        issues.append({
+            "severity": "high",
+            "category": "Best Practice",
+            "title": f"{len(data['implicit_measures'])} implicit measure(s) — raw columns used instead of DAX",
+            "detail": f"Fields like {', '.join(unique_implicit[:3])} are aggregated directly in visuals. This causes inconsistent metrics across the report.",
+            "fix": "Create explicit DAX measures for all KPIs to ensure consistency and reusability.",
+        })
+
+    # Suspect measure names
+    if data["suspect_measures"]:
+        issues.append({
+            "severity": "medium",
+            "category": "Data Quality",
+            "title": f"Suspicious measure names found: {', '.join(data['suspect_measures'][:5])}",
+            "detail": "Measures named 'Dummy', 'Test', 'Old', 'Temp' etc. suggest leftover development artefacts in a production report.",
+            "fix": "Remove or rename all placeholder/test measures before sharing with stakeholders.",
+        })
+
+    # Many pages
+    if len(data["pages"]) > 10:
+        issues.append({
+            "severity": "low",
+            "category": "UX",
+            "title": f"Report has {len(data['pages'])} pages",
+            "detail": "Too many pages makes navigation hard for end users.",
+            "fix": "Group related pages or use bookmarks/buttons for navigation instead.",
+        })
+
+    # --- Model checks (only when DataModelSchema available) ---
     complex_funcs = ["CALCULATE", "FILTER", "ALL", "ALLEXCEPT", "SUMX", "AVERAGEX"]
     for m in data["measures"]:
         expr = m.get("expression", "")
@@ -136,7 +213,6 @@ def _run_powerbi_checks(data: dict) -> list:
                 "fix": "Consider breaking into intermediate measures or using variables (VAR).",
             })
 
-    # Inactive relationships
     inactive = [r for r in data["relationships"] if not r.get("active", True)]
     if inactive:
         issues.append({
@@ -147,7 +223,6 @@ def _run_powerbi_checks(data: dict) -> list:
             "fix": "Activate needed relationships or remove unused ones.",
         })
 
-    # Large number of tables
     if len(data["tables"]) > 15:
         issues.append({
             "severity": "low",
@@ -155,26 +230,6 @@ def _run_powerbi_checks(data: dict) -> list:
             "title": f"Large model: {len(data['tables'])} tables",
             "detail": "Models with many tables are harder to maintain and can impact query performance.",
             "fix": "Review if all tables are needed. Consider consolidating lookup tables.",
-        })
-
-    # No measures at all
-    if not data["measures"] and data["tables"]:
-        issues.append({
-            "severity": "high",
-            "category": "Best Practice",
-            "title": "No measures found in the model",
-            "detail": "All calculations appear to be implicit or in visuals directly. This leads to inconsistent metrics.",
-            "fix": "Create explicit measures for all KPIs to ensure consistency across reports.",
-        })
-
-    # Many pages
-    if len(data["pages"]) > 10:
-        issues.append({
-            "severity": "low",
-            "category": "UX",
-            "title": f"Report has {len(data['pages'])} pages",
-            "detail": "Too many pages makes navigation hard for end users.",
-            "fix": "Group related pages or use bookmarks/buttons for navigation instead.",
         })
 
     return issues
