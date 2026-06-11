@@ -49,11 +49,16 @@ def parse_pbix(file_bytes: bytes) -> dict:
                 pass
 
         # --- Data model (tables, measures, relationships) ---
-        model_files = [n for n in names if "DataModel" in n or "DataModelSchema" in n]
+        # Newer .pbix files use binary "DataModel" (VertiPaq/ABF format)
+        # Older ones use "DataModelSchema" (JSON). We can only parse JSON.
+        has_binary_model = "DataModel" in names and "DataModelSchema" not in names
+        if has_binary_model:
+            results["binary_model"] = True
+
+        model_files = [n for n in names if "DataModelSchema" in n]
         for mf in model_files:
             try:
                 raw = zf.read(mf)
-                # DataModelSchema is UTF-16, DataModel may be binary — try both
                 for encoding in ("utf-16-le", "utf-8"):
                     try:
                         text = raw.decode(encoding, errors="ignore")
@@ -66,7 +71,7 @@ def parse_pbix(file_bytes: bytes) -> dict:
                 pass
 
         # Fallback: scan any JSON-like file for measures
-        if not results["measures"]:
+        if not results["measures"] and not has_binary_model:
             for name in names:
                 if name.endswith(".json"):
                     try:

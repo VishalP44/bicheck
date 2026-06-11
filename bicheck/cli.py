@@ -159,6 +159,18 @@ def main():
         parsed = parse_pbix(file_bytes) if ext == "pbix" else parse_tableau(file_bytes, filepath)
         score_data = calculate_score(parsed["issues"])
 
+    if parsed.get("binary_model"):
+        console.print(Panel(
+            "[yellow]⚠  This file uses a binary data model (newer Power BI format).[/yellow]\n"
+            "   Model checks (measures, tables, relationships) could not be run.\n"
+            "   Layout and visual checks are still applied.\n\n"
+            "[dim]   To get full model analysis, export a DataModelSchema from Power BI Desktop\n"
+            "   or email the file to [bold]vishalrpatil2010@gmail.com[/bold] for a manual audit.[/dim]",
+            border_style="yellow",
+            padding=(1, 2),
+        ))
+        console.print()
+
     if "parse_error" in parsed:
         console.print(f"[yellow]⚠  Partial parse: {parsed['parse_error']}[/yellow]\n")
 
