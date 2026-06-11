@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bicheck"
+version = "0.1.0"
+description = "Instant health check for Power BI and Tableau reports"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Vishal Patil", email = "vishalrpatil2010@gmail.com" }]
+requires-python = ">=3.9"
+keywords = ["powerbi", "tableau", "bi", "audit", "analytics"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Topic :: Office/Business",
+]
+dependencies = [
+    "lxml>=5.0",
+    "rich>=13.0",
+]
+
+[project.scripts]
+bicheck = "bicheck.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/VishalP44/bicheck"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["bicheck*"]
